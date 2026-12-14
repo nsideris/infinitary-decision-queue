@@ -1,0 +1,24 @@
+{
+  "api": 1,
+  "name": "n-sideris",
+  "version": "1.0.0",
+  "title": "Decision Queue",
+  "placement": { "x": "left", "y": "top" },
+  "order": 40,
+  "size": "content",
+  "reads": ["tasks.board"],
+  "commands": [
+    {
+      "id": "open-next",
+      "label": "Open the next decision",
+      "asks": "open-next",
+      "words": ["decision", "queue", "waiting", "card", "next"]
+    },
+    {
+      "id": "approve-low-risk",
+      "label": "Approve low-risk decisions",
+      "asks": "approve-low-risk",
+      "words": ["approve", "batch", "low", "risk", "review"]
+    }
+  ]
+}

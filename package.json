@@ -1,0 +1,11 @@
+{
+  "name": "decision-queue",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "lint": "node scripts/lint.mjs",
+    "test": "node --experimental-strip-types --test queue.test.ts",
+    "check": "npm run lint && npm test"
+  }
+}
