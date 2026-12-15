@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  APPROVE_COMMAND,
   APPROVE_REFUSAL,
   BLOCKED_WEIGHT,
+  ELIGIBLE_WHY,
+  MERGE_ACTION,
+  MERGE_ANYWAY_ACTION,
+  MERGE_HELD_MARK,
   RISK_DIMENSIONS,
   URGENCY_WEIGHT,
   batchEligible,
@@ -195,26 +200,67 @@ describe("collectQueue", () => {
   });
 });
 
+const mergeButton = { id: MERGE_ACTION, effect: { kind: "merge", after: "close" } };
+
 describe("batch eligibility", () => {
   const low = levels("low");
 
-  it("requires a card, no merge, a review id, and every dimension low", () => {
-    assert.equal(batchEligible(ranked({ cardId: "card", reviewTaskId: "review-1", risk: low })).ok, true);
+  it("requires a merge, a review id, and every dimension low", () => {
+    const gate = batchEligible(ranked({ cardId: "card", merges: true, reviewTaskId: "review-1", risk: low }));
+    assert.equal(gate.ok, true);
+    assert.equal(ELIGIBLE_WHY.includes("one merge"), true);
   });
 
-  it("refuses a blank card, a merge, a missing review, and any higher dimension", () => {
+  it("refuses a blank card, a card that does not merge, a missing review, and any higher dimension", () => {
     assert.equal(batchEligible(ranked({ cardId: "  " })).code, "no-card");
     assert.equal(
-      batchEligible(ranked({ cardId: "card", merges: true, reviewTaskId: "review-1", risk: low })).code,
-      "merge",
+      batchEligible(ranked({ cardId: "card", merges: false, reviewTaskId: "review-1", risk: low })).code,
+      "not-merge",
     );
-    assert.equal(batchEligible(ranked({ cardId: "card", risk: low })).code, "no-review");
-    assert.equal(batchEligible(ranked({ cardId: "card", reviewTaskId: "   ", risk: low })).code, "no-review");
+    assert.equal(batchEligible(ranked({ cardId: "card", merges: true, risk: low })).code, "no-review");
+    assert.equal(
+      batchEligible(ranked({ cardId: "card", merges: true, reviewTaskId: "   ", risk: low })).code,
+      "no-review",
+    );
     const raised = levels("low", { sensitivity: "medium" });
     assert.equal(
-      batchEligible(ranked({ cardId: "card", reviewTaskId: "review-1", risk: raised })).code,
+      batchEligible(ranked({ cardId: "card", merges: true, reviewTaskId: "review-1", risk: raised })).code,
       "not-low-risk",
     );
+  });
+
+  it("keeps one host merge and refuses an extra merge, a held merge, and a missing version", () => {
+    const ready = {
+      cardId: "card",
+      merges: false,
+      reviewTaskId: "review-1",
+      risk: low,
+      cardStatus: "ready",
+      version: "offer-1/life-1",
+      actions: [mergeButton],
+    };
+    assert.equal(batchEligible(ready).ok, true);
+    assert.equal(
+      batchEligible({ ...ready, actions: [mergeButton, { id: MERGE_ANYWAY_ACTION, passes: "checks", effect: { kind: "merge", after: "close" } }] }).code,
+      "extra-merge",
+    );
+    assert.equal(
+      batchEligible({ ...ready, actions: [mergeButton, { id: "land", effect: { kind: "merge", after: "continue" } }] }).code,
+      "extra-merge",
+    );
+    assert.equal(
+      batchEligible({ ...ready, actions: [{ id: "approve", effect: { kind: "settle", mode: "merge" } }] }).code,
+      "extra-merge",
+    );
+    assert.equal(
+      batchEligible({ ...ready, actions: [], body: `<p ${MERGE_HELD_MARK}="[]"></p>` }).code,
+      "merge-held",
+    );
+    assert.equal(batchEligible({ ...ready, actions: [] }).code, "not-merge");
+    assert.equal(batchEligible({ ...ready, version: null }).code, "no-version");
+    assert.equal(batchEligible({ ...ready, version: "no-slash" }).code, "no-version");
+    assert.equal(batchEligible({ ...ready, cardStatus: "streaming" }).code, "not-ready");
+    assert.equal(batchEligible({ ...ready, ended: true }).code, "ended");
   });
 
   it("does not treat a missing or partial chart as low risk", () => {
@@ -237,23 +283,24 @@ describe("batch eligibility", () => {
 
   it("lists only the eligible items", () => {
     const items = [
-      ranked({ cardId: "keep", reviewTaskId: "review-1", risk: low }),
-      ranked({ cardId: "merge", merges: true, reviewTaskId: "review-1", risk: low }),
-      ranked({ cardId: "plain" }),
+      ranked({ cardId: "keep", merges: true, reviewTaskId: "review-1", risk: low }),
+      ranked({ cardId: "note", merges: false, reviewTaskId: "review-1", risk: low }),
+      ranked({ cardId: "plain", merges: true }),
     ];
     assert.deepEqual(eligibleItems(items).map((item) => item.cardId), ["keep"]);
   });
 });
 
 describe("batch commit", () => {
-  it("never writes, and still names the eligible set", () => {
+  it("never writes, and still names the eligible set and the command", () => {
     const low = levels("low");
     const items = [
-      ranked({ cardId: "keep", reviewTaskId: "review-1", risk: low }),
-      ranked({ cardId: "plain" }),
+      ranked({ cardId: "keep", merges: true, reviewTaskId: "review-1", risk: low }),
+      ranked({ cardId: "plain", merges: true }),
     ];
     const committed = commitBatch(items);
     assert.equal(committed.wrote, false);
+    assert.equal(committed.command, APPROVE_COMMAND);
     assert.equal(committed.reason, APPROVE_REFUSAL);
     assert.deepEqual(committed.included.map((item) => item.cardId), ["keep"]);
   });

@@ -44,4 +44,28 @@ Daydream has no `runbook.json`. Its manifest is `manifest.json`, and the install
 
 The consent card names one read: the task board. From that read the panel lists waiting decisions and counts them in the collapsed header. A tap uses `point.showCard`, which the board read grants, to open Infinitary's own card on the stage.
 
-The panel cannot approve a card. `PanelTaskMove` does not include merge or discard, and `waitingCardMerges` says only the card's own button merges. The batch button confirms and lists eligible rows, then stops without writing. Eligibility needs card fields the board type does not currently include (`risk`, `reviewTaskId`), so the button stays off until a row carries them.
+The panel cannot press Merge. `PanelTaskMove` does not include merge or discard, and `PanelPoint` cannot run a shell command or write the clipboard. The batch control copies `decision-queue-approve`. That command is what approves. Eligibility on the board needs `risk` and `reviewTaskId`, which `PanelTaskRow` does not declare, so the panel's count stays empty until a row carries them. The command reads those fields itself.
+
+## Approve low-risk merges
+
+Infinitary installs its captain command as `infinitary-axi` (`/usr/bin/infinitary-axi` on Ubuntu, Fedora, and Arch, linked at the same name in the app's `resources/axi-bin`). It talks to the open app through the local door. No door files means the app is closed. A crewmate's shell is refused. This repository does not call anything else.
+
+From this repository:
+
+```
+npm link
+decision-queue-approve
+```
+
+`npm link` puts `decision-queue-approve` on your path. Without that, run `node scripts/batch-approve.mjs` from the repository, or `npm run approve`.
+
+The first run prints who would be approved and who would not, and asks `y/N`. Enter approves nothing. `--dry-run` skips the question. `--yes` approves the eligible cards. A run that is not a terminal, such as a script with no `--yes`, is a dry run.
+
+Safety:
+
+- Only an open, ready card with one host `merge` button, a non-empty `reviewTaskId`, and every risk dimension `low`.
+- Merge anyway, a second merge, a merge on another button, and a merge the host is holding off the card are excluded.
+- Each press is `infinitary-axi card act <id> merge --version <the version from the listing>`. The version is not read again. A changed card is refused.
+- Cards are pressed one at a time. One refusal does not approve a later card that was not eligible. The process exits non-zero if any press failed.
+
+`INFINITARY_AXI` is the binary name when it is not `infinitary-axi`.
