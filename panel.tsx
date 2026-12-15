@@ -1,11 +1,12 @@
 import type { PanelProps, PanelTaskBoard, PanelTaskRow } from "@infinitary/contracts";
-import { Button, Empty, MicroLabel, Row } from "@infinitary/ui";
-import { useEffect, useMemo, useState } from "react";
+import { Button, Empty, Input, MicroLabel, Row } from "@infinitary/ui";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  APPROVE_REFUSAL,
+  APPROVE_COMMAND,
+  ELIGIBLE_WHY,
+  boardShowsCardFacts,
   batchEligible,
   collectQueue,
-  commitBatch,
   eligibleItems,
   priorityWord,
   readUnexposedCardFacts,
@@ -62,17 +63,48 @@ function restOf(item: RankedDecision): string {
   return `${item.projectName}. ${item.crewmate}. ${behind}. ${urgency}. ${gate.ok ? "Low risk, reviewed" : gate.reason}`;
 }
 
-export default function Panel({ reads, rail, point, asks, view }: PanelProps) {
+type CommandField = { focus: () => void; select: () => void };
+
+/**
+ * The frame's sandbox is `allow-scripts` only (`FRAME_SANDBOX` in
+ * `src/shared/plugins/containment.ts`). `PanelPoint` has no clipboard and
+ * no way to run a command (`docs/ui-plugins.md`, `docs/personal-panels.md`).
+ * The captain's click selects this field and asks the document to copy
+ * that selection. A frame that refuses leaves the command selected.
+ */
+function copyField(field: CommandField): boolean {
+  field.focus();
+  field.select();
+  const command = globalThis.document?.execCommand;
+  if (!command) return false;
+  try {
+    return command.call(globalThis.document, "copy") === true;
+  } catch {
+    return false;
+  }
+}
+
+export default function Panel({ reads, rail, point, asks, view, keys }: PanelProps) {
   const [board, setBoard] = useState<PanelTaskBoard | null>(null);
-  const [confirming, setConfirming] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const commandField = useRef<CommandField | null>(null);
 
   useEffect(() => reads.subscribe("tasks.board", { closed: false }, (next) => {
     setBoard(next);
   }), [reads]);
 
   const ranked = useMemo(() => (board ? collectQueue(adaptBoard(board)) : null), [board]);
+  const sawFacts = board ? boardShowsCardFacts(board.tasks) : false;
   const included = ranked ? eligibleItems(ranked) : [];
+
+  const copyCommand = () => {
+    const field = commandField.current;
+    if (!field) {
+      setNotice(APPROVE_COMMAND);
+      return;
+    }
+    setNotice(copyField(field) ? "Copied." : "The command is selected. Copy it with the keyboard.");
+  };
 
   useEffect(() => {
     if (!rail) return;
@@ -85,36 +117,22 @@ export default function Panel({ reads, rail, point, asks, view }: PanelProps) {
     const summary = waitingSummary(ranked.length);
     rail.summarize([{ text: summary.text, strong: summary.strong }]);
     rail.refuse("open-next", ranked.length === 0 ? "No decision is waiting" : null);
-    rail.refuse(
-      "approve-low-risk",
-      included.length === 0 ? "None are low-risk and reviewed" : null,
-    );
-  }, [rail, ranked, included.length]);
-
-  useEffect(() => {
-    if (confirming && included.length === 0) setConfirming(false);
-  }, [confirming, included.length]);
+    rail.refuse("approve-low-risk", null);
+  }, [rail, ranked]);
 
   useEffect(() => asks.subscribe((button) => {
     if (!ranked) return;
     if (button === "open-next" && ranked[0]) void openDecision(point, ranked[0]);
-    if (button === "approve-low-risk" && eligibleItems(ranked).length > 0) {
-      setNotice(null);
-      setConfirming(true);
-    }
+    if (button === "approve-low-risk") copyCommand();
   }), [asks, point, ranked]);
-
-  const onCommit = () => {
-    const result = commitBatch(included);
-    setConfirming(false);
-    setNotice(result.wrote ? null : result.reason);
-  };
 
   if (!ranked) {
     return <Empty>Reading the board</Empty>;
   }
 
-  const disabledNote = "None are low-risk with a passed review";
+  const factsNote = sawFacts
+    ? "Counted from the chart and the review on these rows. The command reads the open cards again, skips an extra merge, and sends each card's version."
+    : "This board does not include the risk chart or the review. The command checks both, and it approves only a low-risk reviewed card with one merge.";
 
   return (
     <div>
@@ -139,45 +157,43 @@ export default function Panel({ reads, rail, point, asks, view }: PanelProps) {
           />
         ))
       )}
+      <MicroLabel count={sawFacts ? included.length : undefined}>Low risk</MicroLabel>
+      {sawFacts && included.length === 0 ? <Empty>None on this board are low risk, reviewed, and a merge</Empty> : null}
+      {included.map((item) => (
+        <Row
+          key={item.taskId}
+          title={item.title}
+          tone="ok"
+          toneLabel="Low risk"
+          trailing={item.key}
+          rest={`${item.projectName}. ${ELIGIBLE_WHY}`}
+        />
+      ))}
+      <Empty>{factsNote}</Empty>
+      <Input
+        mono
+        readOnly
+        value={APPROVE_COMMAND}
+        aria-label="Batch approve command"
+        ref={(node) => {
+          commandField.current = node;
+        }}
+        onFocus={(event) => {
+          event.currentTarget.select();
+        }}
+      />
       {notice ? <Empty>{notice}</Empty> : null}
-      {confirming ? (
-        <div>
-          <MicroLabel count={included.length}>Included</MicroLabel>
-          {included.map((item) => (
-            <Row
-              key={item.taskId}
-              title={item.title}
-              tone="ok"
-              toneLabel="Included"
-              trailing={item.key}
-              rest={`${item.projectName}. ${item.crewmate}`}
-            />
-          ))}
-          <div>
-            <Button variant="secondary" size="sm" onClick={() => setConfirming(false)}>
-              Cancel
-            </Button>
-          </div>
-          <div>
-            <Button variant="primary" size="sm" note={APPROVE_REFUSAL} onClick={onCommit}>
-              Approve these
-            </Button>
-          </div>
-        </div>
-      ) : (
+      <div>
         <Button
           variant="primary"
           size="sm"
-          off={included.length === 0}
-          note={included.length === 0 ? disabledNote : "Shows which decisions would be included"}
-          onClick={() => {
-            setNotice(null);
-            setConfirming(true);
-          }}
+          note="Copies the command. It asks before it approves."
+          {...(keys["approve-low-risk"] ?? {})}
+          onClick={copyCommand}
         >
-          Approve low-risk
+          Copy the command
         </Button>
-      )}
+      </div>
     </div>
   );
 }

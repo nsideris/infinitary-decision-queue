@@ -3,9 +3,13 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "bin": {
+    "decision-queue-approve": "./scripts/batch-approve.mjs"
+  },
   "scripts": {
     "lint": "node scripts/lint.mjs",
-    "test": "node --experimental-strip-types --test queue.test.ts",
+    "test": "node --experimental-strip-types --test queue.test.ts approve.test.ts",
+    "approve": "node scripts/batch-approve.mjs",
     "check": "npm run lint && npm test"
   }
 }

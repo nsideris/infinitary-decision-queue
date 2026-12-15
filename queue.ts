@@ -15,9 +15,13 @@
  *   host-validated review of the card's task (INF-63, `cardSchema`).
  * - `PanelTaskRow` does not declare `risk` or `reviewTaskId`. Callers pass
  *   them only when a row actually carries them. Missing means not eligible.
- * - A card that merges is never eligible. `waitingCardMerges` means only
- *   that card's own button merges, and panel moves never include merge or
- *   discard (`PanelTaskMove` in the same contracts file).
+ * - The approve is the host's merge button, id `merge`, on a crewmate's
+ *   merge card (`crewmateCards.ts`). Panel moves never include merge or
+ *   discard (`PanelTaskMove`). `waitingCardMerges` means that card's own
+ *   button merges. The command reads the card's actions and refuses an
+ *   extra merge: Merge anyway (`merge-anyway`, `passes: "checks"`), more
+ *   than one merge, a merge that is not the host's button, or a merge the
+ *   host has held off the card (`data-inf-merge-held` in `mergeHeld.ts`).
  */
 
 export const RISK_DIMENSIONS = [
@@ -105,11 +109,44 @@ export type RankedDecision = {
   risk: RiskAssessment | null;
 };
 
+/**
+ * One button as `inf:cards:list` returns it. The panel's board does not
+ * carry this. The command does, and passes it into `batchEligible`.
+ */
+export type CardActionView = {
+  id?: unknown;
+  effect?: unknown;
+  passes?: unknown;
+};
+
+/** The host's merge button (`crewmateCards.ts`). `card act` presses this id. */
+export const MERGE_ACTION = "merge";
+/** Merge anyway, which the host adds beside a merge on failed checks (`cards.ts`). */
+export const MERGE_ANYWAY_ACTION = "merge-anyway";
+/** The mark on a merge card whose Merge the host has taken off (`cards.ts`). */
+export const MERGE_HELD_MARK = "data-inf-merge-held";
+
+/** The command a captain runs. The panel cannot press Merge. */
+export const APPROVE_COMMAND = "decision-queue-approve";
+
+/** Why a card that passed every gate is in the batch. */
+export const ELIGIBLE_WHY =
+  "Every risk dimension is low, its independent review passed, and it has one merge.";
+
 export type Eligibility =
   | { ok: true }
   | {
       ok: false;
-      code: "no-card" | "merge" | "no-review" | "not-low-risk";
+      code:
+        | "no-card"
+        | "not-merge"
+        | "extra-merge"
+        | "merge-held"
+        | "no-review"
+        | "not-low-risk"
+        | "no-version"
+        | "not-ready"
+        | "ended";
       reason: string;
     };
 
@@ -202,22 +239,109 @@ export function hasPassedReview(reviewTaskId: string | null): boolean {
 }
 
 /**
- * Eligible only when the waiting card is not a merge, a host-validated
- * review id is present, and every risk dimension is low.
+ * The merge a card action asks for, if any (`mergeEffectOf` in
+ * `src/shared/cardEffects.ts`). A settle whose mode is merge, and a legacy
+ * `request_merge`, read as a merge of the change they named then.
  */
-export function batchEligible(
-  item: Pick<RankedDecision, "cardId" | "merges" | "reviewTaskId" | "risk">,
-): Eligibility {
+export function mergeEffectOf(action: { effect?: unknown }): { kind: "merge" } | undefined {
+  const effect = action.effect as { kind?: unknown; mode?: unknown; review?: unknown } | undefined;
+  if (!effect || typeof effect !== "object") return undefined;
+  if (effect.kind === "merge") return { kind: "merge" };
+  if (effect.kind === "settle" && effect.mode === "merge") return { kind: "merge" };
+  if (effect.kind === "request_merge" && typeof effect.review === "string") return { kind: "merge" };
+  return undefined;
+}
+
+function isAnyway(action: CardActionView): boolean {
+  return action.id === MERGE_ANYWAY_ACTION || action.passes === "checks";
+}
+
+/**
+ * The one host merge, or why this card's merges keep it out. Actions the
+ * command read are decisive. Without them, `merges` is the board's
+ * `waitingCardMerges` bit: the card's own button merges, and extra merges
+ * are not on the row.
+ */
+export function routineMerge(
+  actions: readonly CardActionView[] | undefined,
+  merges: boolean,
+  body?: string,
+): Eligibility | { ok: true } {
+  if (actions === undefined) {
+    if (!merges) {
+      return { ok: false, code: "not-merge", reason: "Its waiting card does not merge." };
+    }
+    return { ok: true };
+  }
+  if (actions.some(isAnyway)) {
+    return {
+      ok: false,
+      code: "extra-merge",
+      reason: "It offers Merge anyway, which passes failed checks.",
+    };
+  }
+  const live = actions.filter((action) => mergeEffectOf(action) !== undefined);
+  if (live.length > 1) {
+    return { ok: false, code: "extra-merge", reason: "It has more than one merge." };
+  }
+  if (live.length === 0) {
+    if (typeof body === "string" && body.includes(MERGE_HELD_MARK)) {
+      return {
+        ok: false,
+        code: "merge-held",
+        reason: "Its merge is held until the card shows the current change.",
+      };
+    }
+    return { ok: false, code: "not-merge", reason: "It has no merge button." };
+  }
+  if (live[0]?.id !== MERGE_ACTION) {
+    return {
+      ok: false,
+      code: "extra-merge",
+      reason: "Its merge is not the host's merge button.",
+    };
+  }
+  return { ok: true };
+}
+
+/** `card show`'s version: offer id, a slash, lifecycle id. Either side may be empty, not both. */
+export function versionOk(version: string): boolean {
+  const at = version.indexOf("/");
+  if (at < 0 || version.indexOf("/", at + 1) >= 0) return false;
+  return version.slice(0, at).length > 0 || version.slice(at + 1).length > 0;
+}
+
+export type BatchSubject = Pick<RankedDecision, "cardId" | "merges" | "reviewTaskId" | "risk"> & {
+  /** Set by the command from `inf:cards:list`. Absent on a panel row. */
+  actions?: readonly CardActionView[];
+  body?: string;
+  /**
+   * Set by the command from the listing. Omitted on a panel row, which has
+   * no version. Present and unreadable refuses the card.
+   */
+  version?: string | null;
+  /** Set by the command. A panel row has no card status. */
+  cardStatus?: string;
+  ended?: boolean;
+};
+
+/**
+ * Eligible only with a card, one host merge and no extra merge, a
+ * host-validated review id, and every risk dimension low. The command also
+ * requires a ready card and the version it read.
+ */
+export function batchEligible(item: BatchSubject): Eligibility {
   if (item.cardId.trim().length === 0) {
     return { ok: false, code: "no-card", reason: "It has no waiting card." };
   }
-  if (item.merges) {
-    return {
-      ok: false,
-      code: "merge",
-      reason: "Its card merges, and only that card's own button merges.",
-    };
+  if (item.ended === true) {
+    return { ok: false, code: "ended", reason: "The card has ended." };
   }
+  if (item.actions !== undefined && item.cardStatus !== "ready") {
+    return { ok: false, code: "not-ready", reason: "The card is not ready." };
+  }
+  const merge = routineMerge(item.actions, item.merges, item.body);
+  if (!merge.ok) return merge;
   if (!hasPassedReview(item.reviewTaskId)) {
     return {
       ok: false,
@@ -232,7 +356,21 @@ export function batchEligible(
       reason: "Its risk chart is not low on every dimension.",
     };
   }
+  if (Object.hasOwn(item, "version")) {
+    if (typeof item.version !== "string" || !versionOk(item.version)) {
+      return {
+        ok: false,
+        code: "no-version",
+        reason: "It has no version from the listing, so it cannot be approved as it was read.",
+      };
+    }
+  }
   return { ok: true };
+}
+
+/** True when any row actually carries `risk` or `reviewTaskId`, even if unreadable. */
+export function boardShowsCardFacts(rows: readonly object[]): boolean {
+  return rows.some((row) => "risk" in row || "reviewTaskId" in row);
 }
 
 /**
@@ -315,22 +453,23 @@ export function waitingSummary(count: number): { text: string; strong: boolean }
 }
 
 /**
- * What a confirmed batch would include, and whether this panel can write
- * the answer. It cannot: merge and discard are not panel moves, and a
- * merge stays on the card. `wrote` is therefore always false. Confirming
- * still lists `included` so the captain sees the set before anything else.
+ * What a confirmed batch would include. The panel still cannot press Merge:
+ * `wrote` is false, and `command` is what the captain runs. The command
+ * reads the cards again and asks before it approves.
  */
 export const APPROVE_REFUSAL =
-  "A panel cannot answer a card. Merge and discard stay on the card's own buttons.";
+  "A panel cannot press Merge. Run decision-queue-approve. It checks the open cards again and asks before it approves.";
 
 export function commitBatch(items: readonly RankedDecision[]): {
   included: RankedDecision[];
   wrote: false;
+  command: string;
   reason: string;
 } {
   return {
     included: eligibleItems(items),
     wrote: false,
+    command: APPROVE_COMMAND,
     reason: APPROVE_REFUSAL,
   };
 }
